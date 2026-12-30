@@ -681,22 +681,16 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                     return source.DbSummaries;
                 }
 
-                var psi = new ProcessStartInfo
+                // Antigravity leaves the database in WAL mode without its -wal/-shm files while it is not writing. A read-only
+                // connection cannot open it then; "immutable" can, and nothing is missed because there is no log to read.
+                var output = RunSqlite(source.SummariesDbPath)
+                    ?? RunSqlite(new Uri(source.SummariesDbPath).AbsoluteUri + "?immutable=1");
+                if (output == null)
                 {
-                    FileName = "/usr/bin/sqlite3",
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
-                foreach (var arg in new[] { "-readonly", "-batch", "-list", "-separator", "|", source.SummariesDbPath, SummariesQuery })
-                {
-                    psi.ArgumentList.Add(arg);
+                    PluginLog.Warning($"SQLite summaries of {source.Host} could not be read");
                 }
 
-                using var proc = Process.Start(psi);
-                String line;
-                while (proc != null && (line = proc.StandardOutput.ReadLine()) != null)
+                foreach (var line in (output ?? "").Split('\n'))
                 {
                     var parts = line.Split('|');
                     if (parts.Length >= 3)
@@ -704,7 +698,6 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                         dict[parts[0].Trim()] = (parts[1].Trim(), parts[2].Trim(), parts.Length >= 4 && parts[3].Trim() == "1");
                     }
                 }
-                proc?.WaitForExit(1500);
             }
             catch (Exception ex)
             {
@@ -715,6 +708,31 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             source.DbSummaries = dict;
             source.DbSummariesStamp = stamp;
             return source.DbSummaries;
+        }
+
+        // Rows of the summaries query, or null when sqlite3 failed
+        private static String RunSqlite(String database)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "/usr/bin/sqlite3",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (var arg in new[] { "-readonly", "-batch", "-list", "-separator", "|", database, SummariesQuery })
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                return null;
+            }
+            var output = proc.StandardOutput.ReadToEnd();
+            return proc.WaitForExit(1500) && proc.ExitCode == 0 ? output : null;
         }
 
         // Pairs sessions with their loaded conversation: by id, else (same product) by workspace folder or summary

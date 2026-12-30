@@ -4,6 +4,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
     using System.Collections.Generic;
     using System.Diagnostics;
     using System.Globalization;
+    using System.IO;
     using System.Linq;
     using System.Net.Http;
     using System.Text;
@@ -17,7 +18,8 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
     public sealed class LanguageServerConnection
     {
         public Int32 Pid { get; init; }
-        public Int32 Port { get; set; }
+        public Int32 Port { get; init; }
+        public String Scheme { get; init; } = "https";
         public String Csrf { get; init; } = "";
         public AntigravityHost Host { get; init; }
 
@@ -25,7 +27,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         public Boolean ServesEditorWindow { get; init; }
     }
 
-    // Talks to Antigravity's local language servers (Connect-RPC over HTTPS with a CSRF token),
+    // Talks to Antigravity's local language servers (Connect-RPC on 127.0.0.1 with a CSRF token),
     // the same API the Antigravity UI uses. Antigravity and Antigravity IDE are served side by side.
     public class AntigravityLanguageServerClient
     {
@@ -632,7 +634,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         {
             try
             {
-                return this.Send(server.Port, server.Csrf, method, body);
+                return this.Send(server.Scheme, server.Port, server.Csrf, method, body);
             }
             catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
             {
@@ -652,9 +654,9 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             }
         }
 
-        private JsonDocument Send(Int32 port, String csrf, String method, Object body)
+        private JsonDocument Send(String scheme, Int32 port, String csrf, String method, Object body)
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"https://127.0.0.1:{port}/{ServicePath}/{method}");
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{scheme}://127.0.0.1:{port}/{ServicePath}/{method}");
             req.Headers.Add("x-codeium-csrf-token", csrf);
             var json = body is JsonNode node ? node.ToJsonString() : JsonSerializer.Serialize(body);
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
@@ -723,17 +725,35 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             }
         }
 
-        // Reuses a known server or probes the ports of a new language_server process
+        // Reuses a known server or connects to a new language_server process
         private LanguageServerConnection ParseServer(String line)
         {
-            if (!line.Contains("language_server") || !line.Contains("--csrf_token"))
+            if (!line.Contains("language_server"))
             {
                 return null;
             }
 
-            var csrf = Regex.Match(line, @"--csrf_token\s+([a-zA-Z0-9\-]+)").Groups[1].Value;
             var pidText = line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-            if (String.IsNullOrEmpty(csrf) || !Int32.TryParse(pidText, out var pid))
+            if (!Int32.TryParse(pidText, out var pid))
+            {
+                return null;
+            }
+
+            var host = line.Contains("Antigravity IDE.app", StringComparison.OrdinalIgnoreCase)
+                || line.Contains(@"\Antigravity IDE\", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("--app_data_dir antigravity-ide")
+                ? AntigravityHost.Ide
+                : AntigravityHost.App;
+
+            // Token on the command line: Antigravity IDE and the app before 2.42. Newer app versions
+            // write it, together with the port, to a discovery file only the user can read.
+            var csrf = Regex.Match(line, @"--csrf_token\s+([a-zA-Z0-9\-]+)").Groups[1].Value;
+            var discovered = csrf.Length == 0 ? ReadDiscoveryFile(host, pid) : null;
+            if (discovered != null)
+            {
+                csrf = discovered.Value.Csrf;
+            }
+            if (csrf.Length == 0)
             {
                 return null;
             }
@@ -744,29 +764,20 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                 return known;
             }
 
-            var host = line.Contains("Antigravity IDE.app", StringComparison.OrdinalIgnoreCase)
-                || line.Contains(@"\Antigravity IDE\", StringComparison.OrdinalIgnoreCase)
-                || line.Contains("--app_data_dir antigravity-ide")
-                ? AntigravityHost.Ide
-                : AntigravityHost.App;
-
-            var ports = OperatingSystem.IsWindows()
-                ? WindowsPlatform.GetListeningPorts(pid)
-                : Regex.Matches(RunTool("lsof", $"-a -p {pid} -iTCP -sTCP:LISTEN -P -n"), @":(\d+)\s+\(LISTEN\)")
-                    .Select(m => Int32.Parse(m.Groups[1].Value))
-                    .ToList();
-            foreach (var port in ports)
+            var endpoints = discovered?.Endpoints ?? GetListeningPorts(pid).Select(port => ("https", port)).ToList();
+            foreach (var (scheme, port) in endpoints)
             {
                 try
                 {
-                    using var probe = this.Send(port, csrf, "GetAllCascadeTrajectories", new { });
+                    using var probe = this.Send(scheme, port, csrf, "GetAllCascadeTrajectories", new { });
                     if (probe != null)
                     {
-                        PluginLog.Info($"[LanguageServer] Connected to {host} (pid {pid}) on port {port}");
+                        PluginLog.Info($"[LanguageServer] Connected to {host} (pid {pid}) on {scheme} port {port}");
                         return new LanguageServerConnection
                         {
                             Pid = pid,
                             Port = port,
+                            Scheme = scheme,
                             Csrf = csrf,
                             Host = host,
                             ServesEditorWindow = line.Contains("--enable_lsp")
@@ -781,6 +792,52 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
 
             return null;
         }
+
+        // ~/.gemini/<product>/daemon/*.json: { pid, httpsPort, httpPort, csrfToken, ... }; a port of 0 is switched off.
+        // Files of ended servers can stay behind, so only the one naming the running process counts.
+        private static (String Csrf, List<(String Scheme, Int32 Port)> Endpoints)? ReadDiscoveryFile(AntigravityHost host, Int32 pid)
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini",
+                host == AntigravityHost.Ide ? "antigravity-ide" : "antigravity", "daemon");
+            if (!Directory.Exists(dir))
+            {
+                return null;
+            }
+
+            foreach (var file in Directory.GetFiles(dir, "*.json"))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                    var root = doc.RootElement;
+                    var csrf = GetString(root, "csrfToken");
+                    if (ReadInt64(root, "pid", 0) != pid || csrf.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    var endpoints = new List<(String, Int32)>
+                    {
+                        ("https", (Int32)ReadInt64(root, "httpsPort", 0)),
+                        ("http", (Int32)ReadInt64(root, "httpPort", 0))
+                    };
+                    return (csrf, endpoints.Where(e => e.Item2 > 0).ToList());
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+                {
+                    // Just being written or removed; read again at the next discovery
+                }
+            }
+
+            return null;
+        }
+
+        private static List<Int32> GetListeningPorts(Int32 pid) =>
+            OperatingSystem.IsWindows()
+                ? WindowsPlatform.GetListeningPorts(pid)
+                : Regex.Matches(RunTool("lsof", $"-a -p {pid} -iTCP -sTCP:LISTEN -P -n"), @":(\d+)\s+\(LISTEN\)")
+                    .Select(m => Int32.Parse(m.Groups[1].Value))
+                    .ToList();
 
         // ---------------------------------------------------------------- Helpers
 
