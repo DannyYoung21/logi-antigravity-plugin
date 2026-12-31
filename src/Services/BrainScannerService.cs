@@ -12,8 +12,8 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
     using Loupedeck.AntigravityControllerPlugin.Models;
 
     // Discovers Antigravity sessions (Antigravity app: ~/.gemini/antigravity, Antigravity IDE:
-    // ~/.gemini/antigravity-ide and its language servers), merges in live status from the
-    // language servers, assigns them to keypad slots and keeps the quota up to date.
+    // ~/.gemini/antigravity-ide and its language servers, Antigravity CLI: its status line), merges in
+    // live status from the language servers, assigns them to keypad slots and keeps the quota up to date.
     public class BrainScannerService : IDisposable
     {
         private static readonly Lazy<BrainScannerService> _instance = new(() => new BrainScannerService());
@@ -25,6 +25,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         private const String SummariesQuery = "SELECT conversation_id, title, workspace_uris, not_fully_idle FROM conversation_summaries;";
 
         private readonly DataSource[] _sources;
+        private readonly CliSessionReader _cli;
         private readonly Timer _pollTimer;
         private readonly SlotAssignmentService _slotAssignment = new();
         private readonly Dictionary<String, (AgentSessionState State, DateTime Since)> _statusHistory = new(StringComparer.OrdinalIgnoreCase);
@@ -85,6 +86,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                     SummariesDbPath = Path.Combine(geminiDir, x.Item2, "conversation_summaries.db")
                 })
                 .ToArray();
+            this._cli = new CliSessionReader(geminiDir, SessionWindow);
 
             this._pollTimer = new Timer(this.OnPollTick, null, 100, 400); // 400ms polling for responsive updates
         }
@@ -183,13 +185,13 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
             });
         }
 
-        // Session that waits for an answer: the given one, else the last opened slot, else any
+        // Session that waits for an answer the keypad can give: the given one, else the last opened slot, else any
         public AntigravitySession GetPendingSession(AntigravitySession preferred = null)
         {
-            if (preferred?.State == AgentSessionState.Permission) return preferred;
+            if (preferred?.State == AgentSessionState.Permission && preferred.CanBeControlled) return preferred;
             var active = this.GetActiveSession();
-            if (active?.State == AgentSessionState.Permission) return active;
-            return this.GetWaitingSessions().FirstOrDefault(s => s.State == AgentSessionState.Permission);
+            if (active?.State == AgentSessionState.Permission && active.CanBeControlled) return active;
+            return this.GetWaitingSessions().FirstOrDefault(s => s.State == AgentSessionState.Permission && s.CanBeControlled);
         }
 
         // Sessions waiting for the user (permission or a choice), the one waiting longest first
@@ -199,6 +201,11 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         // Answers the pending request. session == null answers every waiting session (Allow Once only).
         public void AnswerPermission(AntigravitySession session, PermissionDecision decision)
         {
+            if (session?.CanBeControlled == false)
+            {
+                return;
+            }
+
             var cascadeId = session?.CascadeId;
             PluginLog.Info($"[{decision}] Requested for {session?.DisplayName ?? "all sessions"} (cascade: {cascadeId ?? "all"})");
 
@@ -215,7 +222,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
         // Stop key of a slot: stops a running agent, resumes a stopped one
         public void StopOrResume(AntigravitySession session)
         {
-            if (session == null)
+            if (session?.CanBeControlled != true)
             {
                 return;
             }
@@ -238,7 +245,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
 
         // What the global Stop key does right now
         public Boolean GlobalKeyResumes =>
-            !this.Sessions.Any(s => s.State == AgentSessionState.Thinking) &&
+            !this.Sessions.Any(s => s.State == AgentSessionState.Thinking && s.CanBeControlled) &&
             this.Sessions.Any(s => s.State == AgentSessionState.Stopped);
 
         // Global Stop key: stops every running agent; when nothing runs, resumes what it stopped last
@@ -303,11 +310,30 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
 
         // Brings the session's Antigravity product to the front. Neither the app nor the IDE lets other
         // programs open a specific conversation, so the session is also made the "last opened slot".
-        public void OpenSession(AntigravitySession session) =>
-            ActivateApp(session?.Host ?? this.PreferredHost());
+        // A CLI session brings its terminal app to the front.
+        public void OpenSession(AntigravitySession session)
+        {
+            if (session?.Host != AntigravityHost.Cli)
+            {
+                ActivateApp(session?.Host ?? this.PreferredHost());
+            }
+            else if (session.TerminalBundleId.Length > 0)
+            {
+                RunDetached("open", "-b", session.TerminalBundleId);
+            }
+        }
 
         // Brings the Antigravity product of the last opened slot to the front (app by default)
-        public void FocusAntigravityWindow() => ActivateApp(this.PreferredHost());
+        public void FocusAntigravityWindow()
+        {
+            var active = this.GetActiveSession();
+            if (active?.Host == AntigravityHost.Cli)
+            {
+                this.OpenSession(active);
+                return;
+            }
+            ActivateApp(this.PreferredHost());
+        }
 
         // New conversation in the product of the last opened slot, via its own shortcut (Cmd+Shift+L in
         // both the app and the IDE, Ctrl+Shift+L on Windows). Needs accessibility access for the Logi Plugin Service on macOS.
@@ -450,6 +476,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                 sessions.Add(session);
                 trajectories[session] = t;
             }
+            sessions.AddRange(this._cli.Read(nowUtc)); // complete as they are
 
             // One tile per project: keep the most recent session of each project
             var tracked = sessions
@@ -470,8 +497,8 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                 // Product closed: tiles fall back to Idle but keep the project name. With its window closed
                 // but still running in the background, finished sessions turn Idle too; agents that still
                 // work or wait for permission keep showing it (they can still be answered from the keypad).
-                if (!client.IsRunning(s.Host) ||
-                    (!client.HasOpenWindow(s.Host) && s.State != AgentSessionState.Thinking && !s.IsWaitingForUser))
+                if (s.Host != AntigravityHost.Cli && (!client.IsRunning(s.Host) ||
+                    (!client.HasOpenWindow(s.Host) && s.State != AgentSessionState.Thinking && !s.IsWaitingForUser)))
                 {
                     s.State = AgentSessionState.Idle;
                 }
@@ -490,7 +517,12 @@ namespace Loupedeck.AntigravityControllerPlugin.Services
                 }
             }
 
-            var quota = client.GetLiveQuota() ?? new QuotaSummary();
+            // The CLI's limits count while neither the app nor the IDE runs
+            var quota = client.GetLiveQuota();
+            if (quota == null || (!client.IsRunning(AntigravityHost.App) && !client.IsRunning(AntigravityHost.Ide)))
+            {
+                quota = this._cli.Quota ?? quota ?? new QuotaSummary();
+            }
             var signature = BuildChangeSignature(slotMap, quota);
 
             lock (this._lock)

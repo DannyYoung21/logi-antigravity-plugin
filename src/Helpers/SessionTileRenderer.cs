@@ -308,7 +308,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Helpers
 
         public static BitmapImage RenderAllowOnceKey(AntigravitySession session, PluginImageSize imageSize) =>
             RenderAnswerKey(session?.State == AgentSessionState.Permission, "Allow", "Once", imageSize,
-                (bb, cx, cy, color) => DrawCheckMark(bb, cx, cy, color, 3.5f));
+                (bb, cx, cy, color) => DrawCheckMark(bb, cx, cy, color, 3.5f), enabled: session?.CanBeControlled != false);
 
         public static BitmapImage RenderAllowConversationKey(AntigravitySession session, PluginImageSize imageSize) =>
             RenderAnswerKey(session?.State == AgentSessionState.Permission, "Allow", "in Chat", imageSize,
@@ -339,10 +339,11 @@ namespace Loupedeck.AntigravityControllerPlugin.Helpers
             return bb.ToImage();
         }
 
-        // Shared look of the approval keys: amber while a session waits
+        // Shared look of the approval keys: amber while a session waits, muted if it cannot be answered from the keypad (CLI)
         private static BitmapImage RenderAnswerKey(Boolean isPending, String line1, String line2, PluginImageSize imageSize,
-            Action<BitmapBuilder, Int32, Int32, BitmapColor> drawIcon)
+            Action<BitmapBuilder, Int32, Int32, BitmapColor> drawIcon, Boolean enabled = true)
         {
+            isPending &= enabled;
             using var bb = new BitmapBuilder(imageSize);
             var w = bb.Width;
             var h = bb.Height;
@@ -353,9 +354,9 @@ namespace Loupedeck.AntigravityControllerPlugin.Helpers
             var cy = top + line1H + line2H + gap + iconH / 2;
 
             bb.Clear(isPending ? TilePermissionColor : TileBaseColor);
-            bb.DrawText(line1, 0, top, w, line1H, isPending ? TextDark : TextWhite, 17);
-            bb.DrawText(line2, 0, top + line1H, w, line2H, isPending ? TextDark : TextDim, 16);
-            drawIcon(bb, cx, cy, isPending ? TextDark : AccentGreen);
+            bb.DrawText(line1, 0, top, w, line1H, isPending ? TextDark : enabled ? TextWhite : TextMuted, 17);
+            bb.DrawText(line2, 0, top + line1H, w, line2H, isPending ? TextDark : enabled ? TextDim : TextMuted, 16);
+            drawIcon(bb, cx, cy, isPending ? TextDark : enabled ? AccentGreen : TextMuted);
 
             return bb.ToImage();
         }

@@ -114,7 +114,7 @@ namespace Loupedeck.AntigravityControllerPlugin.Actions
                 "WeeklyResetTime" => SessionTileRenderer.RenderResetKey(group, "7d", limits.Weekly, quota.IsLive, imageSize),
                 "Stop" => SessionTileRenderer.RenderStopKey(
                     resume: session?.State == AgentSessionState.Stopped,
-                    active: session?.State == AgentSessionState.Thinking || session?.IsWaitingForUser == true,
+                    active: session?.CanBeControlled == true && (session.State == AgentSessionState.Thinking || session.IsWaitingForUser),
                     imageSize),
                 _ => this.GetButtonImage(imageSize)
             };

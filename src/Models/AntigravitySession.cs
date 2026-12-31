@@ -30,11 +30,13 @@ namespace Loupedeck.AntigravityControllerPlugin.Models
         Gemini4
     }
 
-    // The two Antigravity products; each runs its own language server and keeps its own data folder
+    // The Antigravity products. App and IDE run their own language server and keep their own data folder;
+    // the CLI reports its state through its status line.
     public enum AntigravityHost
     {
         App,    // Antigravity.app (agent manager), ~/.gemini/antigravity
-        Ide     // Antigravity IDE.app, ~/.gemini/antigravity-ide
+        Ide,    // Antigravity IDE.app, ~/.gemini/antigravity-ide
+        Cli     // Antigravity CLI (agy) in a terminal, ~/.gemini/antigravity-cli
     }
 
     // Answers to a pending permission request (same choices as the Antigravity UI)
@@ -57,6 +59,12 @@ namespace Loupedeck.AntigravityControllerPlugin.Models
         public DateTime StatusSince { get; set; } = DateTime.MinValue;
         public String LiveCascadeId { get; set; } = String.Empty;
         public String WorkspaceUri { get; set; } = String.Empty;
+
+        // Terminal app an Antigravity CLI session runs in (empty if unknown)
+        public String TerminalBundleId { get; set; } = String.Empty;
+
+        // Permission answers, Stop and Resume work for the app and the IDE; a CLI session is only shown
+        public Boolean CanBeControlled => this.Host != AntigravityHost.Cli;
 
         public Int64 InputTokens { get; set; }
         public Int64 OutputTokens { get; set; }

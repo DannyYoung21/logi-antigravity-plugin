@@ -22,14 +22,14 @@ agent sessions to the **Logitech MX Creative Keypad** (macOS and Windows).
 - **5h / 7d limits** – usage and reset time for Gemini, Gemini 4 (weekly only) and third-party models (Claude, GPT).
 - **Slot Order** – sticky slots, most recent activity first, or most recent status change first.
 
-Works with both the Antigravity app and Antigravity IDE.
+Works with both the Antigravity app and Antigravity IDE. Sessions of the Antigravity CLI can be shown too (macOS), see below.
 
 ## Requirements
 
 - macOS, or Windows 10/11
 - Logi Options+ with the Logi Plugin Service (version 6.0 or later)
 - Logitech MX Creative Keypad
-- Antigravity and/or Antigravity IDE
+- Antigravity, Antigravity IDE and/or Antigravity CLI (macOS only)
 
 ### Permissions
 
@@ -38,10 +38,39 @@ Works with both the Antigravity app and Antigravity IDE.
 On Windows it sends Ctrl+Shift+L and needs no extra permission.
 All other actions work without extra permissions.
 
+## Antigravity CLI (macOS)
+
+Sessions of the [Antigravity CLI](https://antigravity.google/product/antigravity-cli) (`agy`) appear as "CLI: project" tiles with their
+status (including a waiting permission request), context, tokens and limits. The plugin uses the CLI's documented
+[status line](https://antigravity.google/docs/cli/statusline) for this, which has to be set up once:
+
+1. Install the plugin and start `agy` once, then wait half a minute. The plugin puts its script into `~/.gemini/antigravity-cli/mx-keypad/`.
+2. Add this to `~/.gemini/antigravity-cli/settings.json` inside the outer braces `{ }`, separated from other settings by a
+   comma (create the file if it does not exist):
+
+   ```json
+   "statusLine": {
+     "type": "command",
+     "command": "~/.gemini/antigravity-cli/mx-keypad/statusline.sh",
+     "stack_with_default": true
+   }
+   ```
+
+3. Restart `agy`.
+
+Already using your own status line? Keep it by passing its command to the script and leaving out `stack_with_default`:
+`"command": "~/.gemini/antigravity-cli/mx-keypad/statusline.sh '~/my-statusline.sh'"`
+
+CLI sessions are display only: Allow, Deny, Stop and Resume do not work for them, please answer in the terminal.
+Pressing the tile's status key brings the terminal app to the front (not the exact tab). While the app or the IDE is running,
+the limit keys show their account's limits. To remove it, delete the `statusLine` entry and the `mx-keypad` folder.
+
 ## Privacy
 
 Everything stays on your computer. The plugin only talks to the Antigravity language servers running locally
 (127.0.0.1) and reads Antigravity's local session folders. It sends no data to the internet and collects no analytics.
+For the CLI, the last status of each session is stored in `~/.gemini/antigravity-cli/mx-keypad/sessions` without your email address,
+readable only by you, and deleted 48 hours after the session ended.
 
 ## Known limitations
 
@@ -62,8 +91,8 @@ Requires the .NET SDK and Logi Options+ (the build references `PluginApi.dll` fr
 
 ```bash
 dotnet build -c Release src
-logiplugintool pack bin/Release AntigravityController_1_2.lplug4
-logiplugintool verify AntigravityController_1_2.lplug4
+logiplugintool pack bin/Release AntigravityController_1_4.lplug4
+logiplugintool verify AntigravityController_1_4.lplug4
 ```
 
 A Debug build registers the plugin with the Logi Plugin Service for development.
